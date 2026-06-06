@@ -58,7 +58,13 @@ class AutoDLClient:
     async def _call(self, method: str, path: str, body: Optional[dict] = None) -> Any:
         if self._http is None:
             raise RuntimeError("AutoDLClient 必须在 `async with AutoDLClient() as c:` 中使用")
-        resp = await self._http.request(method, path, json=body or {})
+        # 实测：AutoDL 线上 API 的 GET 端点（status/snapshot）不接受 JSON body，
+        # 文档标注 GET+body 是误导，实际需要走 query params（?instance_uuid=xxx）。
+        # POST 端点继续用 JSON body。
+        if method.upper() == "GET":
+            resp = await self._http.request(method, path, params=body or {})
+        else:
+            resp = await self._http.request(method, path, json=body or {})
         resp.raise_for_status()  # 网络/HTTP 层错误直接抛 httpx.HTTPStatusError
         payload = resp.json()
         if payload.get("code") != "Success":
