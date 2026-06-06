@@ -4,6 +4,11 @@ AutoDL Pro API 不提供「远程执行命令」接口，只在 snapshot 详情�
 proxy_host / ssh_port / root_password。因此「上 GPU 跑代码」只能走 SSH —— 这是真实约束。
 本模块全部走真实 paramiko 连接，连接/执行失败一律抛 ExecutionError，不伪造结果。
 paramiko 是阻塞库，统一用 asyncio.to_thread 包成异步。
+
+detail 字典来源有两种：
+  - AutoDL 实例：含 proxy_host / ssh_port / root_password（来自 client.get_instance_detail）
+  - 自定义 SSH 实例：含 _source="custom_ssh" / host / port / username / password? / key_filename?
+    （来自 ssh_registry.SshInstance.to_detail）
 """
 from __future__ import annotations
 
@@ -11,6 +16,7 @@ import asyncio
 import os
 import posixpath
 import stat
+import uuid as _uuid_mod
 from typing import Callable, Optional, Tuple
 
 try:
@@ -27,8 +33,33 @@ LineCallback = Callable[[str], None]
 
 
 def ssh_params_from_detail(detail: dict, settings: Optional[Settings] = None) -> dict:
-    """从 snapshot 详情里抽取 SSH 连接参数。"""
+    """从 instance detail 中提取 paramiko.SSHClient.connect 所需参数。
+
+    兼容两种 detail 格式：
+      - AutoDL 格式：proxy_host / ssh_port / root_password
+      - 自定义 SSH 格式：_source="custom_ssh" / host / port / username / password? / key_filename?
+    """
     settings = settings or load_settings()
+
+    if detail.get("_source") == "custom_ssh":
+        host = detail.get("host")
+        port = detail.get("port")
+        username = detail.get("username", "root")
+        if not (host and port):
+            raise ExecutionError("自定义 SSH 实例 detail 缺少 host 或 port")
+        params: dict = {
+            "hostname": host,
+            "port": int(port),
+            "username": username,
+            "timeout": settings.ssh_connect_timeout,
+        }
+        if detail.get("password"):
+            params["password"] = detail["password"]
+        if detail.get("key_filename"):
+            params["key_filename"] = detail["key_filename"]
+        return params
+
+    # AutoDL 格式
     host = detail.get("proxy_host")
     port = detail.get("ssh_port")
     password = detail.get("root_password")
@@ -73,6 +104,10 @@ def _shquote(s: str) -> str:
     return "'" + s.replace("'", "'\"'\"'") + "'"
 
 
+# ──────────────────────────────────────────
+# 阻塞执行（同步，在 to_thread 中运行）
+# ──────────────────────────────────────────
+
 def _exec_blocking(
     params: dict,
     command: str,
@@ -107,12 +142,136 @@ async def exec_command(
     workdir: Optional[str] = None,
     settings: Optional[Settings] = None,
 ) -> Tuple[int, str, str]:
-    """在实例上执行命令，stdout 逐行回调 on_line。返回 (exit_code, stdout, stderr)。"""
+    """在实例上阻塞执行命令，stdout 逐行回调 on_line。返回 (exit_code, stdout, stderr)。"""
     params = ssh_params_from_detail(detail, settings)
     return await asyncio.to_thread(_exec_blocking, params, command, on_line, env, workdir)
 
 
-# ---------------- SFTP 上传 / 下载 ----------------
+# ──────────────────────────────────────────
+# 非阻塞提交（nohup 后台，立即返回 PID）
+# ──────────────────────────────────────────
+
+def _exec_detach_blocking(
+    params: dict,
+    command: str,
+    log_path: str,
+    env: Optional[dict],
+    workdir: Optional[str],
+) -> Tuple[int, str]:
+    """用 nohup 后台提交命令，SSH 断开后进程继续运行。返回 (pid, log_path)。"""
+    client = _connect(params)
+    try:
+        full = _build_command(command, workdir, env)
+        # 将整个命令包成一个 bash -c 字符串，nohup 后台运行，stdout/stderr 重定向到 log_path
+        detach_cmd = (
+            f"nohup bash -c {_shquote(full)} "
+            f"> {_shquote(log_path)} 2>&1 & echo $!"
+        )
+        _stdin, stdout, stderr = client.exec_command(detach_cmd, get_pty=False)
+        pid_str = stdout.read().decode("utf-8", errors="replace").strip()
+        exit_code = stdout.channel.recv_exit_status()
+        if exit_code != 0 or not pid_str.isdigit():
+            err = stderr.read().decode("utf-8", errors="replace").strip()
+            raise ExecutionError(
+                f"后台提交失败 (exit={exit_code}): {err or pid_str!r}"
+            )
+        return int(pid_str), log_path
+    finally:
+        client.close()
+
+
+async def exec_detach(
+    detail: dict,
+    command: str,
+    log_path: str,
+    *,
+    env: Optional[dict] = None,
+    workdir: Optional[str] = None,
+    settings: Optional[Settings] = None,
+) -> Tuple[int, str]:
+    """在实例上非阻塞提交命令（nohup），SSH 拿到 PID 后立即断开。
+
+    Returns:
+        (pid, log_path) — pid 为远端进程 PID，log_path 为远端日志文件路径。
+    """
+    params = ssh_params_from_detail(detail, settings)
+    return await asyncio.to_thread(
+        _exec_detach_blocking, params, command, log_path, env, workdir
+    )
+
+
+# ──────────────────────────────────────────
+# PID 管理
+# ──────────────────────────────────────────
+
+def _check_pid_blocking(params: dict, pid: int) -> bool:
+    client = _connect(params)
+    try:
+        cmd = f"kill -0 {pid} 2>/dev/null && echo running || echo gone"
+        _stdin, stdout, _stderr = client.exec_command(cmd, get_pty=False)
+        return stdout.read().decode("utf-8", errors="replace").strip() == "running"
+    finally:
+        client.close()
+
+
+async def check_pid(
+    detail: dict,
+    pid: int,
+    *,
+    settings: Optional[Settings] = None,
+) -> bool:
+    """检查远端进程 PID 是否仍在运行。"""
+    params = ssh_params_from_detail(detail, settings)
+    return await asyncio.to_thread(_check_pid_blocking, params, pid)
+
+
+def _tail_remote_file_blocking(params: dict, remote_path: str, n: int) -> str:
+    client = _connect(params)
+    try:
+        cmd = f"tail -n {n} {_shquote(remote_path)} 2>/dev/null || true"
+        _stdin, stdout, _stderr = client.exec_command(cmd, get_pty=False)
+        return stdout.read().decode("utf-8", errors="replace")
+    finally:
+        client.close()
+
+
+async def tail_remote_file(
+    detail: dict,
+    remote_path: str,
+    n: int = 100,
+    *,
+    settings: Optional[Settings] = None,
+) -> str:
+    """读取远端文件末尾 N 行（常用于查看 detach 模式日志）。"""
+    params = ssh_params_from_detail(detail, settings)
+    return await asyncio.to_thread(_tail_remote_file_blocking, params, remote_path, n)
+
+
+def _kill_pid_blocking(params: dict, pid: int, signal: int) -> bool:
+    client = _connect(params)
+    try:
+        cmd = f"kill -{signal} {pid} 2>/dev/null; echo $?"
+        _stdin, stdout, _stderr = client.exec_command(cmd, get_pty=False)
+        return stdout.read().decode("utf-8", errors="replace").strip() == "0"
+    finally:
+        client.close()
+
+
+async def kill_pid(
+    detail: dict,
+    pid: int,
+    signal: int = 15,
+    *,
+    settings: Optional[Settings] = None,
+) -> bool:
+    """向远端进程发送信号（默认 SIGTERM=15）。返回 True 表示 kill 命令本身执行成功。"""
+    params = ssh_params_from_detail(detail, settings)
+    return await asyncio.to_thread(_kill_pid_blocking, params, pid, signal)
+
+
+# ──────────────────────────────────────────
+# SFTP 上传 / 下载
+# ──────────────────────────────────────────
 
 def _sftp_mkdirs(sftp: "paramiko.SFTPClient", remote_dir: str) -> None:
     if not remote_dir or remote_dir in ("/", "."):
